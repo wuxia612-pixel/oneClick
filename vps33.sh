@@ -3,6 +3,7 @@
 # 用法：bash vps33.sh [install|ssh|show]
 # 所有密钥都在 VPS 本地生成，脚本内不含任何凭据。
 set -Eeuo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8
 
 XRAY_VERSION="v26.12.22"
 XRAY_SHA256="70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
@@ -15,6 +16,7 @@ CANDIDATES=(www.python.org www.debian.org www.kernel.org addons.mozilla.org
             www.nvidia.com www.amd.com www.oracle.com www.gnu.org www.postgresql.org)
 
 WORK=""
+TEST_PID=""
 FIREWALL_STATE="未启用"
 
 info() { printf '\n\033[32m==> %s\033[0m\n' "$*"; }
@@ -22,18 +24,29 @@ warn() { printf '\033[33m[注意] %s\033[0m\n' "$*"; }
 die()  { printf '\033[31m[停止] %s\033[0m\n' "$*" >&2; exit 1; }
 
 trap 'printf "\033[31m[出错] 第 %s 行执行失败，已停止。请把上面的报错发出来（不要包含密钥）。\033[0m\n" "$LINENO" >&2' ERR
-trap '[[ -z "$WORK" ]] || rm -rf "$WORK"' EXIT
+trap '[[ -z "$TEST_PID" ]] || kill "$TEST_PID" 2>/dev/null; [[ -z "$WORK" ]] || rm -rf "$WORK"' EXIT
 
 ask() { # ask 变量名 提示语
-    local reply
-    read -r -p "$2" reply </dev/tty
-    printf -v "$1" '%s' "$reply"
+    local _input # 不能与调用者的变量同名，否则结果传不出去
+    read -r -p "$2" _input </dev/tty
+    printf -v "$1" '%s' "$_input"
 }
 
 confirm_login() { # 在自动撤销前等待用户输入 YES
     local reply=""
     read -r -t 240 -p "$1" reply </dev/tty || true
     [[ "$reply" == "YES" ]]
+}
+
+schedule_undo() { # schedule_undo 单元名 命令... ：5 分钟后自动执行撤销命令
+    local unit=$1; shift
+    cancel_undo "$unit"
+    systemd-run --quiet --collect --unit="$unit" --on-active=5m --timer-property=AccuracySec=1s "$@"
+}
+
+cancel_undo() {
+    systemctl stop "$1.timer" 2>/dev/null || true
+    systemctl reset-failed "$1.service" 2>/dev/null || true
 }
 
 ssh_ports() { sshd -T | awk '$1 == "port" {print $2}' | sort -un; }
@@ -56,13 +69,18 @@ check_port() {
     fi
 }
 
-update_system() {
-    info "更新系统并安装依赖"
+install_packages() {
+    info "安装依赖"
     export DEBIAN_FRONTEND=noninteractive
-    local opts=(-y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
-    apt-get -o DPkg::Lock::Timeout=300 update </dev/null
-    apt-get "${opts[@]}" full-upgrade </dev/null
-    apt-get "${opts[@]}" install curl unzip openssl nftables sudo ca-certificates unattended-upgrades </dev/null
+    local opts=(-y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold) i
+    for i in 1 2 3 4 5 6; do # 刚开机时系统可能正在自动更新，占用软件源锁
+        apt-get update </dev/null && break
+        [[ $i -lt 6 ]] || die "软件源更新失败，请检查上方报错。"
+        warn "软件源暂时不可用，20 秒后重试。"
+        sleep 20
+    done
+    apt-get "${opts[@]}" install curl unzip openssl nftables sudo iproute2 ca-certificates unattended-upgrades </dev/null
+    # 安全更新交给系统每天自动安装，不在这里整机升级
     cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -85,7 +103,7 @@ EOF
 install_xray() {
     info "安装 Xray $XRAY_VERSION"
     WORK=$(mktemp -d)
-    curl -fL --retry 3 -o "$WORK/xray.zip" \
+    curl -fL --retry 5 --retry-all-errors --connect-timeout 15 -o "$WORK/xray.zip" \
         "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/Xray-linux-64.zip"
     echo "$XRAY_SHA256  $WORK/xray.zip" | sha256sum -c - || die "安装包校验失败，未安装。"
     unzip -q "$WORK/xray.zip" xray -d "$WORK"
@@ -95,44 +113,40 @@ install_xray() {
     xray version
 }
 
-probe_target() { # 三次都合格时输出最慢一次的 TLS 秒数
-    local host=$1 i out ver code tls server worst=0
+probe_target() { # probe_target 域名 strict|loose ：三次都合格时输出最慢一次的 TLS 秒数
+    local host=$1 mode=$2 i out ver code tls server worst=0
     for i in 1 2 3; do
         out=$(curl -sSI -o /dev/null -m 6 --http2 --tlsv1.3 --curves X25519 \
             -w '%{http_version} %{http_code} %{time_appconnect} %header{server}' \
             "https://$host/" 2>/dev/null) || return 1
         read -r ver code tls server <<<"$out"
-        [[ "$ver" == 2 && "$code" == 200 && "${server,,}" != *cloudflare* ]] || return 1
+        [[ "$ver" == 2 ]] || return 1
+        [[ "$mode" == loose || ( "$code" == 200 && "${server,,}" != *cloudflare* ) ]] || return 1
         worst=$(awk -v a="$worst" -v b="$tls" 'BEGIN {print (b > a) ? b : a}')
     done
     echo "$worst"
 }
 
-choose_target() {
-    info "测试伪装目标站（每个测 3 次）"
-    local host tls best="" best_tls=999 input
-    for host in "${CANDIDATES[@]}"; do
-        if tls=$(probe_target "$host"); then
-            printf '  合格    %-24s TLS %ss\n' "$host" "$tls"
-            if awk -v a="$tls" -v b="$best_tls" 'BEGIN {exit !(a < b)}'; then
-                best=$host; best_tls=$tls
+choose_target() { # 自动选择延迟最低的合格域名
+    info "测试伪装目标站（每个测 3 次，自动选最快的）"
+    local host tls mode best_tls=999
+    TARGET=""
+    for mode in strict loose; do
+        for host in "${CANDIDATES[@]}"; do
+            if tls=$(probe_target "$host" "$mode"); then
+                printf '  合格    %-24s TLS %ss\n' "$host" "$tls"
+                if awk -v a="$tls" -v b="$best_tls" 'BEGIN {exit !(a < b)}'; then
+                    TARGET=$host; best_tls=$tls
+                fi
+            else
+                printf '  不合格  %s\n' "$host"
             fi
-        else
-            printf '  不合格  %s\n' "$host"
-        fi
+        done
+        [[ -z "$TARGET" ]] || break
+        [[ "$mode" == loose ]] || warn "没有完全合格的域名，放宽条件再测一次。"
     done
-    while true; do
-        ask input "目标站域名${best:+（直接回车使用 $best）}: "
-        TARGET=${input:-$best}
-        if [[ ! "$TARGET" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ ]]; then
-            warn "域名格式不对，请重新输入。"
-        elif [[ "$TARGET" == "$best" ]] || probe_target "$TARGET" >/dev/null; then
-            break
-        else
-            warn "$TARGET 未通过测试，请换一个。"
-        fi
-    done
-    echo "已选择：$TARGET"
+    [[ -n "$TARGET" ]] || die "所有目标站都连不上，请检查 VPS 的网络和 DNS。"
+    echo "已自动选择：$TARGET"
 }
 
 detect_ip() {
@@ -227,6 +241,7 @@ proxies:
     client-fingerprint: chrome
     reality-opts:
       public-key: $pub
+      support-x25519mlkem768: true
       short-id: "$s1"
 EOF
     mv "$candidate" "$CONFIG"
@@ -269,14 +284,71 @@ EOF
     echo "Xray 正在运行，TCP 443 已监听。"
 }
 
+self_test() { # 用生成的链接真实连接一次，确认节点可用
+    info "自检：通过节点访问外网"
+    local link re out="" i url
+    link=$(grep '^vless://' "$CLIENT")
+    re='^vless://([^@]+)@([^:]+):443\?.*&sni=([^&]+)&.*&pbk=([^&]+)&sid=([^&]+)&'
+    [[ "$link" =~ $re ]] || die "节点信息格式不对：$CLIENT"
+    [[ -n "$WORK" ]] || WORK=$(mktemp -d)
+    cat > "$WORK/test.json" <<EOF
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [{"listen": "127.0.0.1", "port": 10833, "protocol": "socks"}],
+  "outbounds": [{
+    "protocol": "vless",
+    "settings": {
+      "address": "${BASH_REMATCH[2]}", "port": 443, "id": "${BASH_REMATCH[1]}",
+      "flow": "xtls-rprx-vision", "encryption": "none"
+    },
+    "streamSettings": {
+      "network": "raw", "security": "reality",
+      "realitySettings": {
+        "serverName": "${BASH_REMATCH[3]}", "fingerprint": "chrome",
+        "publicKey": "${BASH_REMATCH[4]}", "shortId": "${BASH_REMATCH[5]}"
+      }
+    }
+  }]
+}
+EOF
+    xray run -c "$WORK/test.json" >"$WORK/test.log" 2>&1 &
+    TEST_PID=$!
+    sleep 2
+    for i in 1 2 3; do
+        for url in https://api.ipify.org https://icanhazip.com; do
+            out=$(curl -4 -fsS -m 10 -x socks5h://127.0.0.1:10833 "$url" 2>/dev/null) && break 2
+        done
+        sleep 2
+    done
+    kill "$TEST_PID" 2>/dev/null || true
+    TEST_PID=""
+    if [[ -z "$out" ]]; then
+        tail -n 10 "$WORK/test.log"
+        journalctl -u xray -n 10 --no-pager
+        die "节点自检失败，请把上面的日志发出来。"
+    fi
+    echo "自检通过，经节点访问的出口 IP：$out"
+}
+
+print_links() {
+    info "节点链接（内容等同密码，不要截图或发给别人）"
+    cat "$CLIENT"
+}
+
 setup_firewall() {
     info "设置防火墙"
     local tables ports port_set p
     tables=$(nft list tables)
     if [[ "$tables" == *vps33_guard* ]]; then
-        FIREWALL_STATE="已启用"
-        echo "防火墙规则已存在，跳过。"
-        return
+        if grep -qF "$NFT_CONF" /etc/nftables.conf; then
+            FIREWALL_STATE="已启用"
+            echo "防火墙规则已存在，跳过。"
+            return
+        fi
+        # 上次没有确认、还在等待自动撤销：先清掉再重新设置
+        cancel_undo vps33-undo
+        nft delete table inet vps33_guard
+        tables=$(nft list tables)
     fi
     if [[ -n "$tables" ]] || command -v docker >/dev/null || systemctl is-active --quiet ufw || systemctl is-active --quiet firewalld; then
         warn "检测到其他防火墙规则或 Docker，跳过。请在原防火墙中放行 TCP 443。"
@@ -308,31 +380,28 @@ table inet vps33_guard {
 }
 EOF
     nft -c -f "$NFT_CONF"
-    systemd-run --unit=vps33-undo --on-active=5m /usr/sbin/nft delete table inet vps33_guard
+    schedule_undo vps33-undo /usr/sbin/nft delete table inet vps33_guard
     nft -f "$NFT_CONF"
     echo
     warn "防火墙已临时启用，5 分钟后自动撤销。放行的 SSH 端口：$(echo $ports)"
     echo "请保留本窗口，立刻在 FinalShell 新开一个连接测试登录。"
     if confirm_login "新窗口登录成功后，输入 YES 并回车（4 分钟内有效）: "; then
-        systemctl stop vps33-undo.timer
+        cancel_undo vps33-undo
         nft list table inet vps33_guard >/dev/null
         grep -qF "$NFT_CONF" /etc/nftables.conf || echo "include \"$NFT_CONF\"" >> /etc/nftables.conf
         nft -c -f /etc/nftables.conf
         systemctl enable nftables
         FIREWALL_STATE="已启用"
     else
-        warn "未确认，防火墙会自动撤销。以后可重新运行本脚本来启用。"
+        warn "未确认，防火墙会自动撤销，节点不受影响。以后运行 vps33 可重新启用。"
     fi
 }
 
 cmd_install() {
     check_system
     check_port
-    echo "将更新系统、开启 BBR、安装 Xray 并设置防火墙。不会清空磁盘，也不会改 SSH 登录方式。"
-    local reply
-    ask reply "继续请输入 y: "
-    [[ "$reply" == [yY] ]] || die "已取消，未做修改。"
-    update_system
+    echo "将安装 Xray 节点、开启 BBR、设置防火墙。不会清空磁盘，也不会改 SSH 登录方式。"
+    install_packages
     if [[ -f "$0" && ! "$0" -ef /usr/local/sbin/vps33 ]]; then
         install -m 755 "$0" /usr/local/sbin/vps33
     fi
@@ -340,12 +409,15 @@ cmd_install() {
     install_xray
     write_config
     start_service
+    self_test
+    print_links
+    echo "节点已经可以使用。下面设置防火墙，之后会再显示一次链接。"
     setup_firewall
+    print_links
     info "安装完成"
-    echo "Xray：运行中    防火墙：$FIREWALL_STATE"
-    echo "查看节点信息：vps33 show（内容等同密码，不要截图外发）"
-    echo "改为密钥登录：vps33 ssh"
-    [[ ! -f /var/run/reboot-required ]] || warn "系统更新需要重启才能生效，请在方便时执行 reboot。"
+    echo "Xray：运行中    自检：通过    防火墙：$FIREWALL_STATE"
+    echo "v2rayN：复制 vless:// 开头的整行，从剪贴板导入。"
+    echo "再次查看链接：vps33 show    改为密钥登录：vps33 ssh"
 }
 
 cmd_ssh() {
@@ -379,7 +451,7 @@ cmd_ssh() {
     ask reply "两步都成功后输入 YES: "
     [[ "$reply" == YES ]] || die "未确认，原登录方式保持不变。"
 
-    systemd-run --unit=vps33-ssh-undo --on-active=5m /bin/sh -c "rm -f $SSH_CONF; systemctl reload ssh"
+    schedule_undo vps33-ssh-undo /bin/sh -c "rm -f $SSH_CONF; systemctl reload ssh"
     cat > "$SSH_CONF" <<'EOF'
 PermitRootLogin no
 PasswordAuthentication no
@@ -391,13 +463,13 @@ EOF
     if [[ "$effective" != *"permitrootlogin no"* || "$effective" != *"passwordauthentication no"* \
         || "$effective" != *"kbdinteractiveauthentication no"* ]]; then
         rm -f "$SSH_CONF"
-        systemctl stop vps33-ssh-undo.timer
+        cancel_undo vps33-ssh-undo
         die "SSH 设置没有按预期生效，已撤销。"
     fi
     systemctl reload ssh
     warn "新设置已生效，5 分钟后自动撤销。请再新开一个窗口，用 $ADMIN_USER 登录。"
     if confirm_login "登录成功后输入 YES 并回车（4 分钟内有效）: "; then
-        systemctl stop vps33-ssh-undo.timer
+        cancel_undo vps33-ssh-undo
         [[ -f "$SSH_CONF" ]] || die "设置已被自动撤销，请重新运行。"
         info "SSH 加固完成，以后用 $ADMIN_USER 登录，再执行 sudo -i"
     else
